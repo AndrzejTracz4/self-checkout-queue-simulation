@@ -44,7 +44,8 @@ class Params:
     switch_threshold_s: float = 173.0  # zmiana kolejki, gdy zysk > 2 obsługi u kasjera
     jockey_check_s: float = 10.0       # co ile sekund klient rozgląda się w kolejce
 
-    # interwencje asystenta na SCO (ECR 2026): Poisson na transakcję
+    # interwencje asystenta na SCO: częstość z ECR 2026 (1000 wezwań na 10 000 transakcji),
+    # czas 30 s to założenie (środek zakresu 15-45 s dojścia pracownika, ECR 2026)
     intervention_rate: float = 0.1
     intervention_mean_s: float = 30.0
     intervention_cv: float = 0.5
@@ -58,5 +59,7 @@ class Params:
 
     # eksperyment: rozgrzewka odrzucana z wyników, potem pomiar
     warmup_h: float = 2.0
+    # po końcu pomiaru nikt nowy nie wchodzi, a klienci w sklepie są obsługiwani do końca
+    drain_h: float = 2.0
 
     hours: float = 10.0

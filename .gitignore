@@ -1,7 +1,6 @@
-__pycache__/
-*.pyc
-.venv/
-venv/
-.idea/
-data/pos/*.csv
-results/
+   __pycache__/
+   *.pyc
+   .venv/
+   venv/
+   .idea/
+   results/

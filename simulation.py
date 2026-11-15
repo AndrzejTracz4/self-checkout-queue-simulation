@@ -117,8 +117,12 @@ class Store:
 
     def arrivals(self):
         mean_gap = 3600 / self.p.arrivals_per_hour
+        end = self.p.hours * 3600
         while True:
-            yield self.env.timeout(self.arrival_rng.exponential(mean_gap))
+            gap = self.arrival_rng.exponential(mean_gap)
+            if self.env.now + gap > end:
+                return   # koniec pomiaru: sklep nie wpuszcza już nowych klientów
+            yield self.env.timeout(gap)
             self.customers_created += 1
             self.env.process(self.customer(self.customers_created))
 
@@ -214,14 +218,16 @@ def run(p=None, seed=0):
     env = simpy.Environment()
     store = Store(env, p, seed)
     env.process(store.arrivals())
-    env.run(until=p.hours * 3600)
+    # dodatkowy czas, żeby obsłużyć klientów, którzy przyszli przed końcem pomiaru
+    env.run(until=(p.hours + p.drain_h) * 3600)
     return pd.DataFrame(store.records)
 
 
 if __name__ == "__main__":
     p = Params()
     df = run(p, seed=1)
-    df = df[~df["balked"] & df["left"].notna()]   # tylko klienci, którzy skończyli zakupy
+    # klienci, którzy doszli do kas w ciągu 10 h i nie zrezygnowali
+    df = df[(df["at_checkouts"] < p.hours * 3600) & ~df["balked"]]
 
     print(f"W0: {p.trad_checkouts} kasa tradycyjna, {p.sco_checkouts} SCO, "
           f"{p.assistants} asystent, {p.arrivals_per_hour:.0f} klientów/h, {p.hours:.0f} h")

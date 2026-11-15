@@ -33,11 +33,14 @@ def confidence_interval(values, level=0.95):
 def summarize(df, p):
     # jedna replikacja -> jeden wiersz wyników; rozgrzewkę odrzucamy
     warmup = p.warmup_h * 3600
+    end = p.hours * 3600
     measured_h = p.hours - p.warmup_h
 
-    arrived = df[df["at_checkouts"] >= warmup]
+    # klienci, którzy doszli do kas w czasie pomiaru (od 2. do 10. godziny)
+    arrived = df[(df["at_checkouts"] >= warmup) & (df["at_checkouts"] < end)]
     served = arrived[~arrived["balked"]]
-    left = df[(df["left"] >= warmup) & ~df["balked"]]
+    # przepustowość: wyjścia w czasie pomiaru
+    left = df[(df["left"] >= warmup) & (df["left"] < end) & ~df["balked"]]
     with_call = served[served["interventions"] > 0]
 
     return {
@@ -107,11 +110,16 @@ if __name__ == "__main__":
     # 1. test nasycenia: przepustowość maksymalna każdego wariantu
     print(f"1. Test nasycenia ({SATURATION_ARRIVALS:.0f} klientów/h, {REPLICATIONS} replikacji)")
     capacity = {}
+    saturation = []
     for name, p in VARIANTS.items():
         res = replicate(replace(p, arrivals_per_hour=SATURATION_ARRIVALS))
+        res["variant"] = name
+        saturation.append(res)
         mean, half = confidence_interval(res["throughput_h"])
         capacity[name] = mean
         print(f"  {name}: {mean:.1f} ± {half:.1f} klientów/h")
+    pd.concat(saturation, ignore_index=True).to_csv(
+        pos_data.RESULTS_DIR / "saturation.csv", index=False)
     print()
 
     # 2. poziomy obciążenia liczone od przepustowości W0
