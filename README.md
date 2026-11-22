@@ -1,32 +1,37 @@
 # Retail POS Queue Simulation
 
-Discrete-event simulation of a hybrid supermarket checkout zone: staffed checkouts, self-checkouts (SCO) and an SCO assistant. The model is calibrated on real point-of-sale data and built with Python and SimPy.
+Discrete-event simulation of a small Polish supermarket checkout zone: one staffed checkout, self-checkouts (SCO) and two employees, a cashier and an SCO assistant who opens a second staffed checkout when the queue grows. Built with Python and SimPy and calibrated on real point-of-sale data.
 
 This repository contains the code for my master's thesis *"Analysis of throughput and reliability of transaction processes in self-checkout systems"* (Computer Science, Lublin University of Technology).
 
 ## Research question
 
-During peak hours, a store manager usually has one extra employee. Should that person become a second SCO assistant, or open another staffed checkout? The simulation compares five layouts of the checkout zone:
+How does the number of self-checkouts change waiting times, queue lengths and the work of the staff in a small supermarket?
 
-| Variant | Staffed | SCO | Assistants |
-|---|---|---|---|
-| W0 (baseline) | 1 | 4 | 1 |
-| W1 | 1 | 4 | 2 |
-| W2 | 2 | 4 | 1 |
-| W3 | 1 | 5 | 1 |
-| W4 | 1 | 5 | 2 |
+Main variant: checkout 1 with a cashier, 4 SCO and an SCO assistant who can open checkout 2. The number of SCO changes from 3 to 6.
 
-## Status
+Hypotheses (H0 is the main research hypothesis):
 
-Work in progress. The model is being built step by step:
+- **H0 (main):** more self-checkouts make the mean wait in the checkout zone shorter.
+- **H1:** with fewer self-checkouts the assistant spends more time at checkout 2, so customers at SCO wait longer for help.
+- **H2:** each additional self-checkout shortens the wait less than the previous one.
+- **H3:** more frequent help calls make the wait longer, and the longer the assistant's walk, the stronger this effect.
 
-- [x] 1. Load and clean POS data, basket size distribution
-- [x] 2. Checkout choice model (logit) calibrated on the data
-- [x] 3. Service time regressions, breaks between customers, exceptions
-- [x] 4. Basic SimPy model with queue verification (Erlang C)
-- [x] 5. Full customer flow: shopping time, queue choice and switching, SCO assistant interventions
-- [x] 6. Experiments: variants W0 to W4, replications, common random numbers
-- [x] 7. Statistics, sensitivity analysis and charts
+## Model in short
+
+One simulated day: the store opens at 6:00, customers enter until 22:00, and the simulation runs until the last customer leaves. Every day starts with an empty store, so this is a terminal simulation and no warm-up period is cut (Law). Every variant runs for 300 independent days.
+
+1. **Arrivals:** Poisson process with a different rate every hour. The daily profile comes from the POS data (entry hour = transaction start minus the mean shopping time for that basket). The store gets 35% of that traffic: about 1,460 customers per day.
+2. **Basket size:** empirical distribution from the POS data.
+3. **Payment:** 23.5% pay cash on average (NBP 2023, supermarkets); smaller baskets pay cash more often (shape from the POS data). Cash payers go to a staffed checkout.
+4. **Shopping time:** 166 s + 37.9 s per item (Larsen et al. 2020), lognormal spread, no upper limit. At 22:00 everyone who is still shopping goes to the checkouts.
+5. **SCO preference:** drawn when the customer reaches the checkouts. Card payers prefer SCO so that 55% of all customers prefer SCO (Biedronka 2026); smaller baskets prefer SCO more often (shape from the POS data).
+6. **Checkout choice:** the customer estimates the wait on both sides (78.8 s per customer at a staffed checkout, 204.4 s / c at c self-checkouts) and goes where they prefer, unless the other side is faster by more than the threshold 2 × (78.8 + 204.4 / c) / 2 (130 s with 4 SCO). Every 10 s a waiting customer checks the other queues and moves if the gain is larger than the same threshold.
+7. **Staffed checkout:** scan time from a log-log regression on the POS data, fitted as in Antczak et al. (2020): regression, Tukey rule on the residuals, regression without the exceptions. 1.8% of transactions get an extra delay (mean 75.3 s). Then a gamma-distributed break (mean 17.1 s).
+8. **Self-checkout:** scan and packing time from regressions on the POS data. One shared queue. On average 0.1 help calls per transaction (ECR 2026), 30 s each (assumption); the SCO is blocked until the help is done.
+9. **Staff:** the cashier calls the assistant when 8 or more people wait at checkout 1 for 2 minutes. The assistant needs time to react (mean 60 s, still helping at SCO), finishes the started and waiting help calls, walks to the checkout (20 s), logs in (45 s) and opens checkout 2. She closes it after 5 minutes without a queue, serves the last customer and walks back. While she is away, a help call waits for the person at the checkouts who finishes a receipt first; that person walks to the SCO, handles all waiting calls and returns.
+
+Measured: wait, scan and service time of every customer; every 10 s the queue lengths, busy checkouts and where the staff are; utilization and busy hours of each checkout group; help calls, wait for help, hours with checkout 2 open and trips of the checkout staff to the SCO.
 
 ## Project structure
 
@@ -34,15 +39,17 @@ Work in progress. The model is being built step by step:
 self-checkout-queue-simulation/
 ├── data/pos/          POS transaction files (CC BY-NC, see below)
 ├── results/           generated output (not tracked)
-├── figures/           charts made by analysis.py
+├── figures/           charts made by figures.py, analysis.py and live.py
 ├── pos_data.py        loading, cleaning, basket size distribution
-├── calibration.py     model parameters estimated from the data (logit, service times)
-├── params.py          model parameters and store layout (variant W0)
-├── simulation.py      full checkout zone model (staffed checkouts + SCO)
+├── calibration.py     parameters estimated from the data
+├── params.py          all model parameters with their sources
+├── simulation.py      one day of the checkout zone
+├── live.py            one day with charts drawn while it runs
 ├── model.py           simplified M/M/c model used for verification
-├── validation.py      model checks against queueing theory (Erlang C, Little's law)
-├── experiments.py     variants W0 to W4: saturation test, warm-up, load levels
-├── analysis.py        hypothesis tests, sensitivity analysis, charts
+├── validation.py      Erlang C, Little's law, regression vs Antczak et al., stability, POS comparison
+├── experiments.py     3 to 6 SCO, help calls x assistant walk, sensitivity analysis
+├── analysis.py        statistics, tests of H0 to H3, sensitivity chart
+├── figures.py         charts from the results of experiments.py and from the POS data
 └── requirements.txt
 ```
 
@@ -64,74 +71,40 @@ source .venv/bin/activate
 pip install -r requirements.txt
 python pos_data.py
 python calibration.py
+python simulation.py    # one day, quick test
+python live.py          # one day with live charts
+python experiments.py   # 7,800 simulated days on all CPU cores, a few minutes
+python analysis.py
 python validation.py
-python simulation.py
-python experiments.py   # about 8 minutes
-python analysis.py      # about 3 minutes
+python figures.py       # needs the results of experiments.py
 ```
-
-Expected output:
-
-- `pos_data.py`: 162,930 valid transactions, 24.6% of them at self-checkouts, mean basket size of 15.5 items.
-- `calibration.py`: logit parameters a = 0.2624 and b = -0.6597 estimated with maximum likelihood. Brent's method then shifts a to 1.6782 so that 54% of customers prefer self-checkouts, the share reported by ECR Retail Loss (2026). It also fits service time regressions (ln T = b + a ln n) for staffed and self-checkouts, flags unusually long transactions with Tukey's rule (1.80% and 1.33%), fits a gamma distribution to breaks between customers at staffed checkouts (mean 17.1 s) and a regression for packing time at self-checkouts (mean 56.6 s).
-- `validation.py`: runs a simplified M/M/4 version of the model (80 customers per hour, mean service 150 s) in 30 replications. The simulated mean wait (150.4 ± 28.2 s) matches the Erlang C formula (148.0 s), and Little's law holds (L = 6.72, λW = 6.70). It also compares transaction times generated by the model with the POS data (mean / median / 90th percentile): staffed checkouts 63.1 / 48 / 129 s in the model vs 62.2 / 50 / 123 s in the data, self-checkouts 97.7 / 74 / 198 s vs 99.7 / 77 / 202 s.
-- `simulation.py`: runs variant W0 for 10 hours with 90 customers per hour. Each customer gets a basket size, shopping time, preferred checkout type and service time drawn from the calibrated distributions. At the checkouts the customer estimates the wait in each queue and picks the preferred checkout type, unless another queue is shorter by more than 173 s. While waiting, the customer checks every 10 s whether switching queues would pay off. At self-checkouts the assistant is called on average 0.1 times per transaction (ECR Retail Loss 2026), about 30 s per call, and the terminal stays blocked until the assistant has finished. 1% of payments need a second card attempt (+48 s, Polasik et al. 2012). If the estimated wait is longer than 30 minutes, the customer leaves without buying (balking). Every customer has their own random number stream, so customer number 57 in replication 3 has the same basket and service times in every variant. With seed 1: 872 customers served, 53.1% prefer self-checkouts and 64.8% use them, mean wait 43 s at self-checkouts and 77 s at the staffed checkout, assistant busy 4.7% of the time.
-- `experiments.py`: runs every variant 30 times (replications). One run is 2 hours of warm-up (dropped), 8 hours of measurement and up to 2 more hours in which no new customers enter and the ones already in the store are served, so long waits at the end of the measurement are not lost. A saturation test with 400 customers per hour gives the maximum throughput of each variant. Load levels of 50, 75, 90 and 115% of the W0 maximum are then run for all variants. Results go to `results/saturation.csv`, `results/replications.csv` and `results/welch_curve.csv`.
-- `analysis.py`: tests hypotheses H1 to H4 with the paired t-test and the Wilcoxon signed-rank test (α = 0.05), runs the sensitivity analysis for four intervention scenarios, checks a 3-hour warm-up and saves four charts to `figures/`. Test results go to `results/hypotheses.csv`.
 
 ## Results
 
-Maximum throughput (saturation test, 400 customers per hour, mean ± 95% confidence interval):
+Mean of 300 days per variant:
 
-| Variant | Customers per hour |
-|---|---|
-| W0 (baseline) | 122.0 ± 0.9 |
-| W1 (+assistant) | 121.4 ± 0.8 |
-| W2 (+staffed checkout) | 164.2 ± 1.1 |
-| W3 (+SCO) | 141.5 ± 0.9 |
-| W4 (+SCO +assistant) | 140.8 ± 1.1 |
+| SCO | Wait, all [s] | Wait, staffed [s] | Wait, SCO [s] | SCO utilization | Max queue, checkout 1 | Wait for help [s] | Checkout 2 open [h] |
+|---|---|---|---|---|---|---|---|
+| 3 | 239 | 253 | 223 | 82% | 12.0 | 16.4 | 4.2 |
+| **4** | **152** | **175** | **136** | **74%** | **10.7** | **7.7** | **1.6** |
+| 5 | 82 | 116 | 61 | 64% | 8.7 | 2.5 | 0.3 |
+| 6 | 48 | 88 | 26 | 55% | 7.4 | 1.5 | 0.1 |
 
-![Maximum throughput](figures/capacity.png)
+| Hypothesis | Result | Verdict |
+|---|---|---|
+| H0 | each additional SCO shortens the wait: by 86, 71 and 34 s (all p < 0.001) | accepted |
+| H1 | with 3, 4, 5, 6 SCO checkout 2 is open 4.2, 1.6, 0.3, 0.1 h and the wait for help is 16.4, 7.7, 2.5, 1.5 s | accepted |
+| H2 | the 5th SCO gains 16 ± 7 s less than the 4th, the 6th 37 ± 5 s less than the 5th (p < 0.001) | accepted |
+| H3 | 0.3 instead of 0 help calls adds 34 s with a 20 s walk, 56 s with 40 s and 103 s with 60 s | accepted |
 
-Hypotheses (paired t-test and Wilcoxon test, α = 0.05):
+Sensitivity analysis: changing one assumption moves the mean wait of the main variant by at most 13 s (calling the assistant after 5 minutes instead of 2).
 
-| Hypothesis | Test | Result | Verdict |
-|---|---|---|---|
-| H1: a second assistant raises throughput more than an extra staffed checkout | W1 − W2, throughput at saturation | −42.8 ± 1.2 customers/h | rejected |
-| H2: more frequent interventions lengthen the wait at self-checkouts | W0 at 90% load, four scenarios | 250 s → 252 s → 340 s → 509 s | accepted |
-| H3: at low load the differences between variants are small | largest difference from W0 | 11.7 s at 50% vs 222 s at 90% | accepted |
-| H4: at high load the assistant limits the self-checkout zone | W4 − W3 at 115% load | −0.1 ± 0.4 customers/h | rejected |
+![Mean wait by number of SCO](figures/01_czekanie_a_liczba_SCO.png)
 
-The assistant is busy only 3 to 8% of the time, so a second assistant has almost nothing to do. H1 stays rejected in all four intervention scenarios, including the pessimistic one (on average 0.1 calls per transaction, 143 s each). A 3-hour warm-up changes the mean waits by about 5 s, well inside the confidence intervals.
-
-![Mean wait by load level](figures/wait_by_load.png)
-
-## How it works, in plain words
-
-Imagine one evening in the store, sped up so that 10 hours take half a second. Customers walk in at random moments, about 1.5 per minute. Each one picks up a random number of products, shops for around 15 minutes and walks to the checkouts. Someone with 3 items usually prefers a self-checkout. Someone with a full trolley prefers the cashier, unless the cashier queue is clearly much longer. While queuing, people look around and move to another queue if it pays off. At a self-checkout something sometimes goes wrong (an age check, a weight error) and the customer waits for the assistant.
-
-We play this evening 30 times with different random numbers and average the results. Every variant (for example "add a second assistant") gets exactly the same 30 evenings with the same customers. So any difference between variants comes from the change in the store, not from luck.
-
-## Key formulas
-
-Load of a group of checkouts (must be below 1, otherwise the queue grows without limit):
-
-$$\rho = \frac{\lambda \, \bar S}{c}$$
-
-λ is arrivals per second, S̄ is the mean service time in seconds and c is the number of checkouts. Example: 90 customers per hour at 4 self-checkouts with 178 s each gives ρ = (90/3600 · 178) / 4 = 1.11. That would be too much if everyone went to the SCOs, which is why customers are split between the two checkout types.
-
-Confidence interval for the mean of n replications:
-
-$$\bar x \pm t_{0.975,\,n-1} \, \frac{s}{\sqrt n}$$
-
-x̄ is the mean, s is the standard deviation across replications and t is the Student t quantile (2.045 for n = 30). Example: mean 122.0 and s = 2.4 give 122.0 ± 2.045 · 2.4 / √30 = 122.0 ± 0.9.
-
-Paired difference with common random numbers:
-
-$$\operatorname{Var}(X - Y) = \operatorname{Var}(X) + \operatorname{Var}(Y) - 2\operatorname{Cov}(X, Y)$$
-
-Variants run on the same customers, so their results are positively correlated and the variance of the difference shrinks. That is why small differences between variants can still be detected.
+![Queues and staff during one day](figures/05_przykladowy_dzien.png)
 
 ## Author
 
 Andrzej Tracz, Lublin University of Technology
+
+Thesis supervisor: Prof. Marek Miłosz

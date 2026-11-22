@@ -4,254 +4,382 @@ import numpy as np
 import pandas as pd
 import simpy
 
+import calibration
 import pos_data
 from params import Params
 
 
-def lognormal_params(mean, cv):
-    # zamiana średniej i CV na mu i s rozkładu lognormalnego
+def logistic(z):
+    return 1 / (1 + math.exp(-z))
+
+
+def lognormal(rng, mean, cv):
+    # liczba losowa z rozkładu lognormalnego o zadanej średniej i współczynniku zmienności
     s2 = math.log(1 + cv ** 2)
-    return math.log(mean) - s2 / 2, math.sqrt(s2)
-
-
-def load_basket_cdf():
-    dist = pd.read_csv(pos_data.RESULTS_DIR / "basket_distribution.csv")
-    return dist["n"].to_numpy(), dist["cdf"].to_numpy()
+    return mean * math.exp(math.sqrt(s2) * rng.normal() - s2 / 2)
 
 
 class Store:
 
-    def __init__(self, env, p, seed):
+    def __init__(self, env, p, rng):
         self.env = env
         self.p = p
-        self.seed = seed
-        # wspólne liczby losowe: osobny strumień na przyjścia i osobny na każdego klienta
-        self.arrival_rng = np.random.default_rng([seed, 0])
-        self.customers_created = 0
+        self.rng = rng
+        self.close_s = len(p.arrivals_per_hour) * 3600   # 16 h od otwarcia = 22:00
+        self.threshold_s = p.switch_threshold_s()        # próg zmiany kolejki, zależy od liczby SCO
 
-        # każda kasa tradycyjna ma swoją kolejkę, SCO mają jedną wspólną
-        self.trad = [simpy.Resource(env, capacity=1) for _ in range(p.trad_checkouts)]
-        self.sco = simpy.Resource(env, capacity=p.sco_checkouts)
-        self.assistant = simpy.Resource(env, capacity=p.assistants)
+        # dwie kasy tradycyjne: [0] kasjerka cały dzień, [1] otwiera asystentka
+        # PriorityResource: osoba z kasy, która idzie do SCO (priorytet -1), wchodzi przed klientów (0)
+        self.trad = [simpy.PriorityResource(env, capacity=1) for _ in range(2)]
+        self.trad_open = 1
+        self.sco = simpy.Resource(env, capacity=p.sco_checkouts)   # jedna wspólna kolejka
+        # asystentka: wezwania mają priorytet 0, wyjście do kasy 2 priorytet 1 (najpierw kończy pomoce)
+        self.assistant = simpy.PriorityResource(env, capacity=1)
 
-        self.basket_n, self.basket_cdf = load_basket_cdf()
-        self.shop_mu, self.shop_s = lognormal_params(p.shopping_mean_s, p.shopping_cv)
-        self.exc_mu, self.exc_s = lognormal_params(p.trad_exception_mean_s, p.trad_exception_cv)
-        self.int_mu, self.int_s = lognormal_params(p.intervention_mean_s, p.intervention_cv)
+        # rozkład koszyka z danych i poziomy obu logitów dobrane do zadanych udziałów
+        basket = pd.read_csv(pos_data.RESULTS_DIR / "basket_distribution.csv")
+        self.basket_n = basket["n"].to_numpy()
+        self.basket_cdf = basket["cdf"].to_numpy()
+        n, w = self.basket_n, basket["share"].to_numpy()
+        self.cash_a = calibration.intercept_for_share(p.cash_b, p.cash_share, n, w)
+        card = 1 - calibration.logistic(self.cash_a + p.cash_b * np.log(n))
+        self.pref_a = calibration.intercept_for_share(p.pref_b, p.sco_share, n, w * card)
 
-        self.records = []
+        self.assistant_place = "SCO"   # gdzie jest asystentka: SCO, zbiera się, idzie, loguje się, kasa 2, wraca
+        self.away = False              # True: asystentki nie ma przy SCO, wezwania obsługuje osoba z kasy
+        self.pending_help = []         # wezwania czekające na osobę z kasy: (zdarzenie, czas pomocy)
+        self.trip_active = False       # czy ktoś z kasy już idzie do SCO
+        self.trips = 0                 # ile razy osoba z kasy poszła do SCO
+        self.in_store = 0              # ilu klientów jest teraz w sklepie
+        self.next_id = 0
+        self.customers = []            # jeden wiersz na klienta
+        self.snapshots = []            # co 10 s: kolejki, zajęte kasy, gdzie jest personel
+        self.staff_log = []            # jeden wiersz na każde otwarcie kasy 2
 
-    # --- losowanie cech klienta ---
+    # --- cechy klienta ---
 
-    def draw_basket(self, rng):
-        u = rng.random()
-        i = np.searchsorted(self.basket_cdf, u)  # pierwsze n, dla którego F(n) >= u
+    def draw_basket(self):
+        i = np.searchsorted(self.basket_cdf, self.rng.random())   # pierwsze n, dla którego F(n) >= u
         return int(self.basket_n[min(i, len(self.basket_n) - 1)])
 
-    def draw_shopping_time(self, rng):
-        return math.exp(self.shop_mu + self.shop_s * rng.normal())
+    def pays_cash(self, n):
+        return self.rng.random() < logistic(self.cash_a + self.p.cash_b * math.log(n))
 
-    def prefers_sco(self, rng, n):
-        z = self.p.logit_a + self.p.logit_b * math.log(n)
-        p_sco = 1 / (1 + math.exp(-z))
-        return rng.random() < p_sco
+    def prefers_sco(self, n):
+        return self.rng.random() < logistic(self.pref_a + self.p.pref_b * math.log(n))
 
-    def draw_interventions(self, rng):
-        # liczba wezwań asystenta (Poisson) i czas każdego z nich (lognormalny)
-        k = rng.poisson(self.p.intervention_rate)
-        return [math.exp(self.int_mu + self.int_s * rng.normal()) for _ in range(k)]
-
-    def draw_card_retry(self, rng):
-        return self.p.card_retry_s if rng.random() < self.p.card_retry_p else 0.0
-
-    # --- czasy obsługi ---
-
-    def trad_service_time(self, rng, n):
+    def shopping_time(self, n):
+        # średnia rośnie z koszykiem, bez górnej granicy; o 22:00 każdy kończy zakupy
         p = self.p
-        t = math.exp(p.trad_b + p.trad_a * math.log(n) + p.trad_sigma * rng.normal())
-        t += rng.gamma(p.trad_break_k, p.trad_break_theta)
-        if rng.random() < p.trad_exception_p:
-            t += math.exp(self.exc_mu + self.exc_s * rng.normal())
-        return t
+        t = lognormal(self.rng, p.shop_base_s + p.shop_per_item_s * n, p.shop_cv)
+        return max(0.0, min(t, self.close_s - self.env.now))
 
-    def sco_service_time(self, rng, n):
-        # zwraca osobno skanowanie i pakowanie, bo interwencja jest między nimi
-        p = self.p
-        scan = math.exp(p.sco_b + p.sco_a * math.log(n) + p.sco_sigma * rng.normal())
-        pack = math.exp(p.pack_b + p.pack_a * math.log(n) + p.pack_sigma * rng.normal())
-        return scan, pack
+    def scan_time(self, n, b, a, sigma):
+        # ln T = b + a ln n + sigma z
+        return math.exp(b + a * math.log(n) + sigma * self.rng.normal())
 
-    # --- szacowanie czekania (to, co klient widzi przy kasach) ---
+    def walk(self):
+        return lognormal(self.rng, self.p.walk_mean_s, self.p.walk_cv)
 
-    def wait_estimate(self, resource, ahead):
-        # ahead = ile osób stoi w kolejce przed klientem
-        if resource is self.sco:
+    # --- wybór kasy ---
+
+    def open_trad(self):
+        return self.trad[:self.trad_open]
+
+    def wait(self, checkout, ahead):
+        # szacowane czekanie, gdy przed klientem stoi "ahead" osób
+        if checkout is self.sco:
             c = self.p.sco_checkouts
-            return max(0, resource.count + ahead - c + 1) * self.p.est_sco_s / c
-        return (resource.count + ahead) * self.p.est_trad_s
+            return max(0, checkout.count + ahead - c + 1) * self.p.est_sco_s / c
+        return (checkout.count + ahead) * self.p.est_trad_s
 
-    def queues(self):
-        # wszystkie kolejki, do których można podejść
-        return self.trad + [self.sco]
+    def choose_checkout(self, cash, prefers_sco):
+        # klient szacuje obie strony naraz i idzie tam, gdzie woli,
+        # chyba że druga strona jest szybsza o więcej niż próg
+        best_trad = min(self.open_trad(), key=lambda r: self.wait(r, len(r.queue)))
+        if cash:
+            return best_trad          # gotówka: tylko kasa tradycyjna
+        gain = self.wait(self.sco, len(self.sco.queue)) - self.wait(best_trad, len(best_trad.queue))
+        if prefers_sco:
+            return best_trad if gain > self.threshold_s else self.sco
+        return self.sco if -gain > self.threshold_s else best_trad
 
-    def choose_queue(self, preferred_sco):
-        # najkrótsza kolejka preferowanego typu, chyba że inna daje dużo krótsze czekanie
-        est = {r: self.wait_estimate(r, len(r.queue)) for r in self.queues()}
-        preferred = [self.sco] if preferred_sco else self.trad
-        best_preferred = min(preferred, key=est.get)
-        best_any = min(est, key=est.get)
-        if est[best_preferred] - est[best_any] > self.p.switch_threshold_s:
-            return best_any
-        return best_preferred
-
-    def better_queue(self, current, request):
-        # czy klient czekający w kolejce zyska na przejściu do innej
-        now = self.wait_estimate(current, current.queue.index(request))
-        others = [r for r in self.queues() if r is not current]
-        best = min(others, key=lambda r: self.wait_estimate(r, len(r.queue)))
-        if now - self.wait_estimate(best, len(best.queue)) > self.p.switch_threshold_s:
+    def better_checkout(self, current, request, cash):
+        # czy stojący klient zyska na przejściu do innej kolejki (preferencja już się nie liczy)
+        now = self.wait(current, current.queue.index(request))
+        options = [r for r in self.open_trad() if r is not current]
+        if not cash and current is not self.sco:
+            options.append(self.sco)
+        if not options:
+            return None
+        best = min(options, key=lambda r: self.wait(r, len(r.queue)))
+        if now - self.wait(best, len(best.queue)) > self.threshold_s:
             return best
         return None
+
+    def lane(self, checkout):
+        if checkout is self.sco:
+            return "SCO"
+        return "kasa 1" if checkout is self.trad[0] else "kasa 2"
 
     # --- procesy ---
 
     def arrivals(self):
-        mean_gap = 3600 / self.p.arrivals_per_hour
-        end = self.p.hours * 3600
-        while True:
-            gap = self.arrival_rng.exponential(mean_gap)
-            if self.env.now + gap > end:
-                return   # koniec pomiaru: sklep nie wpuszcza już nowych klientów
-            yield self.env.timeout(gap)
-            self.customers_created += 1
-            self.env.process(self.customer(self.customers_created))
+        # proces Poissona, w każdej godzinie z inną intensywnością
+        for hour, rate in enumerate(self.p.arrivals_per_hour):
+            rate *= self.p.traffic_share
+            hour_end = (hour + 1) * 3600
+            while rate > 0:
+                gap = self.rng.exponential(3600 / rate)
+                if self.env.now + gap >= hour_end:
+                    break      # następne przyjście wypadłoby w kolejnej godzinie
+                yield self.env.timeout(gap)
+                self.env.process(self.customer())
+            yield self.env.timeout(hour_end - self.env.now)
 
-    def sco_session(self, scan, pack, interventions):
-        # klient zajmuje terminal przez cały czas, także gdy czeka na asystenta
+    def trad_service(self, n):
+        # kasa tradycyjna: skanowanie, czasem opóźnienie, przerwa przed następnym klientem
+        p = self.p
+        scan = self.scan_time(n, p.trad_scan_b, p.trad_scan_a, p.trad_scan_sigma)
+        exception = self.rng.random() < p.trad_exception_p
+        if exception:
+            scan += lognormal(self.rng, p.trad_exception_mean_s, p.trad_exception_cv)
+        pause = self.rng.gamma(p.break_k, p.break_theta)
+        yield self.env.timeout(scan + pause)
+        return {"scan_s": scan, "exception": exception, "break_or_pack_s": pause,
+                "help_calls": 0, "help_wait_s": 0.0, "help_s": 0.0, "helped_by": ""}
+
+    def sco_service(self, n):
+        # SCO: skanowanie, wezwania pomocy (kasa stoi), pakowanie
+        p = self.p
+        scan = self.scan_time(n, p.sco_scan_b, p.sco_scan_a, p.sco_scan_sigma)
         yield self.env.timeout(scan)
-        assistant_wait = 0.0
-        for duration in interventions:
+        calls = self.rng.poisson(p.intervention_rate)
+        help_wait, help_time, helped_by = 0.0, 0.0, []
+        for _ in range(calls):
             called = self.env.now
-            with self.assistant.request() as call:
-                yield call
-                assistant_wait += self.env.now - called
+            duration = lognormal(self.rng, p.intervention_mean_s, p.intervention_cv)
+            if not self.away:
+                # asystentka jest przy SCO: od razu albo po kolei za innymi wezwaniami
+                with self.assistant.request(priority=0) as request:
+                    yield request
+                    help_wait += self.env.now - called
+                    yield self.env.timeout(duration)
+                helped_by.append("asystentka")
+            else:
+                # asystentki nie ma: czeka na osobę z kasy, która pierwsza skończy paragon
+                arrived = self.env.event()
+                self.pending_help.append((arrived, duration))
+                if not self.trip_active:
+                    self.trip_active = True
+                    self.env.process(self.cashier_trip())
+                start, who = yield arrived
+                help_wait += start - called
                 yield self.env.timeout(duration)
+                helped_by.append(who)
+            help_time += duration
+        pack = self.scan_time(n, p.pack_b, p.pack_a, p.pack_sigma)
         yield self.env.timeout(pack)
-        return assistant_wait
+        return {"scan_s": scan, "exception": False, "break_or_pack_s": pack,
+                "help_calls": calls, "help_wait_s": help_wait, "help_s": help_time,
+                "helped_by": ", ".join(helped_by)}
 
-    def customer(self, number):
+    def customer(self):
+        self.in_store += 1
+        self.next_id += 1
+        cid = self.next_id
         entered = self.env.now
+        n = self.draw_basket()
+        cash = self.pays_cash(n)
 
-        # klient nr i ma własny generator, więc ma te same cechy w każdym wariancie
-        rng = np.random.default_rng([self.seed, 1, number])
-        n = self.draw_basket(rng)
-        shopping = self.draw_shopping_time(rng)
-        preferred_sco = self.prefers_sco(rng, n)
-        trad_time = self.trad_service_time(rng, n)
-        scan, pack = self.sco_service_time(rng, n)
-        interventions = self.draw_interventions(rng)
-        card_retry = self.draw_card_retry(rng)
-
-        yield self.env.timeout(shopping)
+        yield self.env.timeout(self.shopping_time(n))
         at_checkouts = self.env.now
+        prefers_sco = not cash and self.prefers_sco(n)   # krok 5: tylko płacący kartą
 
-        queue = self.choose_queue(preferred_sco)
-
-        # rezygnacja: przy zbyt długiej kolejce klient odkłada koszyk i wychodzi
-        if self.wait_estimate(queue, len(queue.queue)) > self.p.balk_wait_s:
-            self.records.append({"entered": entered, "at_checkouts": at_checkouts,
-                                 "left": at_checkouts, "items": n, "balked": True})
-            return
-        request = queue.request()
+        checkout = self.choose_checkout(cash, prefers_sco)
+        first_choice = self.lane(checkout)
+        queue_seen = len(checkout.queue)                   # ile osób stało przed nim w kolejce
+        wait_estimated = self.wait(checkout, queue_seen)
+        request = checkout.request()
         switches = 0
 
-        # czekanie: co jockey_check_s sekund klient sprawdza, czy opłaca się zmienić kolejkę
+        # stanie w kolejce: co 10 s klient sprawdza, czy opłaca się przejść do innej
         while True:
-            yield request | self.env.timeout(self.p.jockey_check_s)
+            yield request | self.env.timeout(self.p.check_every_s)
             if request.triggered:
                 break
-            better = self.better_queue(queue, request)
+            better = self.better_checkout(checkout, request, cash)
             if better is not None:
                 request.cancel()
-                queue = better
-                request = queue.request()
+                checkout = better
+                request = checkout.request()
                 switches += 1
 
-        # zapis w chwili rozpoczęcia obsługi: czekanie jest już znane, nawet jeśli
-        # symulacja skończy się w trakcie obsługi (inaczej gubilibyśmy najdłużej czekających)
         started = self.env.now
-        record = {
-            "entered": entered,
-            "at_checkouts": at_checkouts,
-            "left": np.nan,
-            "items": n,
-            "balked": False,
-            "preferred": "SCO" if preferred_sco else "TRAD",
-            "checkout": "SCO" if queue is self.sco else "TRAD",
-            "switches": switches,
-            "wait_s": started - at_checkouts,
-            "service_s": np.nan,
-            "interventions": 0,
-            "intervention_s": 0.0,
-            "assistant_wait_s": 0.0,
-        }
-        self.records.append(record)
-        assistant_wait = 0.0
-
-        if queue is self.sco:
-            assistant_wait = yield from self.sco_session(scan, pack, interventions)
-            yield self.env.timeout(card_retry)
+        if checkout is self.sco:
+            service = yield from self.sco_service(n)
         else:
-            interventions = []  # u kasjera nie ma wezwań asystenta
-            yield self.env.timeout(trad_time + card_retry)
-        queue.release(request)
+            service = yield from self.trad_service(n)
+        checkout.release(request)
 
-        record["left"] = self.env.now
-        record["service_s"] = self.env.now - started
-        record["interventions"] = len(interventions)
-        record["intervention_s"] = sum(interventions)
-        record["assistant_wait_s"] = assistant_wait
+        self.customers.append({
+            "id": cid,
+            "entered": entered,                       # sekundy od 6:00
+            "at_checkouts": at_checkouts,
+            "started": started,
+            "left": self.env.now,
+            "items": n,
+            "cash": cash,
+            "prefers_sco": prefers_sco,
+            "first_choice": first_choice,             # kasa wybrana przy dojściu
+            "lane": self.lane(checkout),              # kasa, przy której był obsłużony
+            "checkout": "SCO" if checkout is self.sco else "TRAD",
+            "queue_seen": queue_seen,
+            "wait_estimated_s": wait_estimated,
+            "wait_s": started - at_checkouts,         # prawdziwe czekanie w kolejce
+            "switches": switches,                     # ile razy zmienił kolejkę
+            "shopping_s": at_checkouts - entered,
+            "service_s": self.env.now - started,      # całe zajęcie kasy
+            "in_store_s": self.env.now - entered,
+            **service,                                # skan, opóźnienie, przerwa/pakowanie, pomoc
+        })
+        self.in_store -= 1
+
+    # --- personel ---
+
+    def since(self, start, condition):
+        # od kiedy warunek trwa bez przerwy (None, gdy teraz nie trwa)
+        if not condition:
+            return None
+        return self.env.now if start is None else start
+
+    def staff_process(self):
+        # asystentka: gdy przy kasie 1 stoi >= 8 osób przez 2 min, kasjerka ją woła;
+        # asystentka się zbiera, kończy pomoce, idzie, loguje się i otwiera kasę 2
+        p = self.p
+        long_queue_since = None
+        while self.env.now < self.close_s or self.in_store > 0:
+            long_queue_since = self.since(long_queue_since, len(self.trad[0].queue) >= p.call_queue)
+            if long_queue_since is not None and self.env.now - long_queue_since >= p.call_after_s:
+                yield from self.open_second_checkout()
+                long_queue_since = None
+            yield self.env.timeout(p.check_every_s)
+
+    def open_second_checkout(self):
+        p = self.p
+        called = self.env.now
+        self.assistant_place = "zbiera się"
+        yield self.env.timeout(lognormal(self.rng, p.react_mean_s, p.react_cv))   # nadal pomaga przy SCO
+        hold = self.assistant.request(priority=1)    # najpierw kończy rozpoczęte i czekające pomoce
+        yield hold
+        left_sco = self.env.now
+        self.away = True
+        self.assistant_place = "idzie"
+        yield self.env.timeout(self.walk())
+        self.assistant_place = "loguje się"
+        yield self.env.timeout(lognormal(self.rng, p.login_mean_s, p.login_cv))
+        self.trad_open = 2
+        self.assistant_place = "kasa 2"
+        opened = self.env.now
+
+        no_queue_since = None
+        while True:   # zamyka kasę, gdy przy niej nikt nie stoi w kolejce przez 5 min
+            yield self.env.timeout(p.check_every_s)
+            no_queue_since = self.since(no_queue_since, not self.trad[1].queue)
+            if no_queue_since is not None and self.env.now - no_queue_since >= p.close_after_s:
+                break
+        self.trad_open = 1                           # nowi klienci już do niej nie podchodzą
+        while self.trad[1].count or self.trad[1].queue:
+            yield self.env.timeout(p.check_every_s)  # obsługuje ostatniego klienta
+        closed = self.env.now
+        self.assistant_place = "wraca"
+        yield self.env.timeout(self.walk())
+        self.away = False
+        self.assistant_place = "SCO"
+        self.assistant.release(hold)
+        self.staff_log.append({"called": called, "left_sco": left_sco, "opened": opened,
+                               "closed": closed, "back": self.env.now})
+
+    def cashier_trip(self):
+        # osoba przy kasach, która pierwsza skończy paragon, idzie do SCO,
+        # załatwia po kolei wszystkie czekające wezwania i wraca do swojej kasy
+        requests = [c.request(priority=-1) for c in self.open_trad()]
+        yield simpy.AnyOf(self.env, requests)
+        got = next(r for r in requests if r.triggered)
+        for r in requests:
+            if r is not got:
+                if r.triggered:
+                    r.resource.release(r)
+                else:
+                    r.cancel()
+        who = "kasjerka (kasa 1)" if got.resource is self.trad[0] else "asystentka (kasa 2)"
+        self.trips += 1
+        yield self.env.timeout(self.walk())
+        while self.pending_help:
+            arrived, duration = self.pending_help.pop(0)
+            arrived.succeed((self.env.now, who))
+            yield self.env.timeout(duration)
+        self.trip_active = False
+        yield self.env.timeout(self.walk())
+        got.resource.release(got)
+
+    # --- pomiar ---
+
+    def monitor(self):
+        # co 10 s "zdjęcie" strefy kasowej, aż wyjdzie ostatni klient
+        while self.env.now < self.close_s or self.in_store > 0:
+            self.snapshots.append({
+                "time": self.env.now,
+                "trad_open": self.trad_open,
+                "trad_busy": sum(r.count for r in self.trad),
+                "main_queue": len(self.trad[0].queue),          # kolejka do kasy 1
+                "second_queue": len(self.trad[1].queue),        # kolejka do kasy 2
+                "sco_busy": self.sco.count,
+                "sco_queue": len(self.sco.queue),
+                "assistant_place": self.assistant_place,
+                "assistant_busy": self.assistant.count,
+                "cashier_at_sco": self.trip_active,
+                "help_waiting": len(self.assistant.queue) + len(self.pending_help),
+            })
+            yield self.env.timeout(self.p.snapshot_s)
 
 
-def run(p=None, seed=0):
+def run_day(p=None, seed=0):
+    # jeden dzień sklepu: otwarcie 6:00, wejścia do 22:00, symulacja trwa, aż wyjdzie ostatni klient
     p = p or Params()
     env = simpy.Environment()
-    store = Store(env, p, seed)
+    store = Store(env, p, np.random.default_rng(seed))
     env.process(store.arrivals())
-    # dodatkowy czas, żeby obsłużyć klientów, którzy przyszli przed końcem pomiaru
-    env.run(until=(p.hours + p.drain_h) * 3600)
-    return pd.DataFrame(store.records)
+    env.process(store.staff_process())
+    env.process(store.monitor())
+    env.run(until=48 * 3600)   # zabezpieczenie: dzień nie może trwać dłużej niż 48 h
+    if store.in_store:
+        raise RuntimeError(f"po 48 h w sklepie zostało {store.in_store} klientów")
+    staff = pd.DataFrame(store.staff_log, columns=["called", "left_sco", "opened", "closed", "back"])
+    return pd.DataFrame(store.customers), pd.DataFrame(store.snapshots), staff, store.trips
 
 
 if __name__ == "__main__":
     p = Params()
-    df = run(p, seed=1)
-    # klienci, którzy doszli do kas w ciągu 10 h i nie zrezygnowali
-    df = df[(df["at_checkouts"] < p.hours * 3600) & ~df["balked"]]
+    customers, snaps, staff, trips = run_day(p, seed=1)
+    s = snaps[snaps["time"] < len(p.arrivals_per_hour) * 3600]   # godziny otwarcia
+    c = customers
 
-    print(f"W0: {p.trad_checkouts} kasa tradycyjna, {p.sco_checkouts} SCO, "
-          f"{p.assistants} asystent, {p.arrivals_per_hour:.0f} klientów/h, {p.hours:.0f} h")
-    print(f"obsłużonych klientów: {len(df)} ({len(df) / p.hours:.1f} na godzinę)")
-    print(f"preferowało SCO: {(df['preferred'] == 'SCO').mean():.1%}, "
-          f"skorzystało z SCO: {(df['checkout'] == 'SCO').mean():.1%}")
-    print(f"wybrało inny typ kasy niż preferowany: {(df['preferred'] != df['checkout']).mean():.1%}")
-    print(f"zmieniło kolejkę w trakcie czekania: {(df['switches'] > 0).mean():.1%}")
+    print(f"jeden dzień: kasa 1 + {p.sco_checkouts} SCO, 2 osoby; próg zmiany kolejki {p.switch_threshold_s():.0f} s")
+    print(f"klientów: {len(c)}, ostatni wyszedł o {6 + c['left'].max() / 3600:.2f} h")
+    print(f"gotówka: {c['cash'].mean():.1%}, woli SCO: {c['prefers_sco'].mean():.1%}, "
+          f"przy SCO: {(c['checkout'] == 'SCO').mean():.1%}, zmieniło kolejkę: {(c['switches'] > 0).mean():.1%}")
+    print(f"czekanie: średnio {c['wait_s'].mean():.0f} s, mediana {c['wait_s'].median():.0f} s")
     print()
-
-    summary = df.groupby("checkout").agg(
-        klienci=("wait_s", "size"),
-        czekanie_s=("wait_s", "mean"),
-        obsluga_s=("service_s", "mean"),
-        koszyk=("items", "mean"),
-    )
-    print(summary.round(1))
+    print(c.groupby("lane")[["wait_s", "scan_s", "service_s"]].mean().round(1))
     print()
-
-    sco = df[df["checkout"] == "SCO"]
-    busy = df["intervention_s"].sum() / (p.hours * 3600 * p.assistants)
-    print(f"interwencje: {sco['interventions'].sum()} na {len(sco)} transakcji SCO "
-          f"({sco['interventions'].mean():.3f} na transakcję)")
-    print(f"średni czas interwencji: {df['intervention_s'].sum() / max(1, sco['interventions'].sum()):.1f} s")
-    print(f"czekanie na asystenta: średnio {sco.loc[sco['interventions'] > 0, 'assistant_wait_s'].mean():.1f} s "
-          f"(u klientów z interwencją)")
-    print(f"zajętość asystenta: {busy:.1%}")
+    print(f"zajętość kas tradycyjnych: {s['trad_busy'].sum() / s['trad_open'].sum():.1%}")
+    print(f"zajętość kas SCO: {s['sco_busy'].mean() / p.sco_checkouts:.1%}")
+    print(f"kolejka do kasy 1: śr. {s['main_queue'].mean():.1f}, max {s['main_queue'].max()}")
+    print(f"kolejka do SCO: śr. {s['sco_queue'].mean():.1f}, max {s['sco_queue'].max()}")
+    print(f"kasa 2: otwarta {len(staff)} razy, łącznie {(staff['closed'] - staff['opened']).sum() / 3600:.1f} h, "
+          f"od wołania do otwarcia średnio {(staff['opened'] - staff['called']).mean():.0f} s")
+    print(f"osoba z kasy szła do SCO {trips} razy")
+    print()
+    print(f"do params.py: est_trad_s = {c.loc[c.checkout == 'TRAD', 'service_s'].mean():.1f}, "
+          f"est_sco_s = {c.loc[c.checkout == 'SCO', 'service_s'].mean():.1f}")
